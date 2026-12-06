@@ -27,7 +27,7 @@ Tests: `tests/SmarterMail.Tests/McpHostingTests.cs` (settings, read-only counts 
 
 ## MCP protocol dual-stack (HTTP)
 
-`ModelContextProtocol.AspNetCore` 2.1.0 with `WithHttpTransport(options => options.Stateless = true)`:
+`ModelContextProtocol.AspNetCore` 2.4.1 with `WithHttpTransport(options => options.Stateless = true)`:
 
 - **Cursor / Streamable HTTP:** `POST /mcp` `initialize` with `protocolVersion` `2025-11-25` (or
   `2025-06-18`). The SDK echoes the version the client asked. Never answer initialize with

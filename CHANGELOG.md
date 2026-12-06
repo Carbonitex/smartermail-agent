@@ -76,6 +76,10 @@ All notable changes to this project are documented here. The format follows
 - Agent: the default model is Claude Haiku 5.5 (`anthropic/claude-haiku-5.5` on OpenRouter).
 - `upload_attachment`'s `contentId` is replaced by `inline`. SmarterMail rejects every content ID
   but its own, so custom IDs never worked.
+- Dependencies: ModelContextProtocol / ModelContextProtocol.AspNetCore 2.4.1 (from 2.1.0), Fido2
+  4.3.3, Microsoft.Data.Sqlite 10.0.15; tests: Microsoft.AspNetCore.Mvc.Testing 10.0.15,
+  Microsoft.NET.Test.Sdk 18.12.0, xunit.runner.visualstudio 4.0.2. With the newer MCP SDK, structured
+  tool results (such as `upload_attachment`'s) include `null` members instead of omitting them.
 
 ### Fixed
 

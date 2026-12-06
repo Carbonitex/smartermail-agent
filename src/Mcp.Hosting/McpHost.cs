@@ -97,7 +97,7 @@ public static class McpHost
                     .RequireAuthenticatedUser()
                     .AddAuthenticationSchemes(ApiKeyAuthenticationHandler.SchemeName)));
 
-            // Stateless HTTP: no Mcp-Session-Id. Dual-stack via ModelContextProtocol.AspNetCore 2.1.0:
+            // Stateless HTTP: no Mcp-Session-Id. Dual-stack via ModelContextProtocol.AspNetCore 2.4.1:
             // - initialize 2025-11-25 (Cursor Streamable HTTP) echoes that version over SSE
             // - 2026-07-28 is JSON-only: server/discover + per-request params._meta (no initialize, no sessions)
             // - GET/DELETE /mcp return 405 (no SSE GET stream). Never default initialize to 2026-07-28.
