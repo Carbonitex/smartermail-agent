@@ -14,7 +14,7 @@
   <ItemGroup Label="Agent server mode">
     <PackageVersion Include="Cronos" Version="0.13.0" />
     <PackageVersion Include="Fido2" Version="4.3.3" />
-    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="11.0.0" />
   </ItemGroup>
 
   <ItemGroup Label="Tests">
