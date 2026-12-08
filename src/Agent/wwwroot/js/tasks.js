@@ -148,15 +148,78 @@ function taskCard(t, view) {
       (d.emailAccountId ? ' · emails you the result' : '')));
   }
 
+  const note = noteBlock(t);
+  if (note) card.append(note);
+
   const actions = div('task-actions');
   actions.append(
     button('Run now', (b) => run(b, t, false)),
     button('Test run', (b) => run(b, t, true), false, 'Changes are simulated and nothing is emailed'),
     button('Results', () => renderRuns(t)),
-    button('Edit', () => renderEditor(t)),
-    confirmButton('Delete', 'Click again to delete', async () => { await api.deleteTask(t.id); await renderList(); }));
+    button('Edit', () => renderEditor(t)));
+  if (d && d.trigger?.action !== 'alert') {
+    actions.append(button(t.note ? 'Edit note' : 'Note for next run', () => editNote(card, t), false,
+      'A note the next run reads once, e.g. "leave out the follow-up with Dana this time"'));
+  }
+  if (t.enabled && t.nextRunAt && d && !d.trigger) {
+    actions.append(button('Skip next', (b) => act(b, () => api.skipTaskRun(t.id),
+      (r) => `Skipped the run of ${new Date(r.skipped).toLocaleString()}. Next: ${r.task?.nextRunAt ? new Date(r.task.nextRunAt).toLocaleString() : 'none'}.`),
+    false, 'Skip one occurrence; the task stays on'));
+  }
+  if (t.enabled) actions.append(button('Pause', (b) => act(b, () => api.pauseTask(t.id), () => `Paused "${d?.name || 'task'}". Edit it to turn it back on.`)));
+  actions.append(confirmButton('Delete', 'Click again to delete', async () => { await api.deleteTask(t.id); await renderList(); }));
   card.append(actions);
   return card;
+}
+
+/** The task's note for its next run, if any (set here or by the chat). */
+function noteBlock(t) {
+  if (!t.note) return null;
+  const block = div('task-note');
+  block.textContent = `Note for the next run${t.note.setAt ? ` (${new Date(t.note.setAt).toLocaleString()})` : ''}: ` +
+    (t.note.text ?? '(unreadable with this server\'s key)');
+  return block;
+}
+
+/** Edit the note in place: Save, Clear, Cancel. */
+function editNote(card, t) {
+  card.querySelector('.task-note-editor')?.remove();
+  const box = document.createElement('textarea');
+  box.rows = 3;
+  box.maxLength = 1000;
+  box.value = t.note?.text || '';
+  box.placeholder = 'For the next run only, e.g. "Leave out the follow-up with Dana this time."';
+  const editor = div('task-note task-note-editor');
+  const actions = div('task-actions');
+  const save = async (b, text) => {
+    b.disabled = true;
+    try {
+      await api.setTaskNote(t.id, text);
+      await renderList();
+    } catch (err) {
+      hooks.notice(err.body?.error || err.message, 'error');
+      b.disabled = false;
+    }
+  };
+  actions.append(button('Save note', (b) => save(b, box.value), true));
+  if (t.note) actions.append(button('Clear note', (b) => save(b, null)));
+  actions.append(button('Cancel', () => editor.remove()));
+  editor.append(para('The next run reads this once, after its prompt; then it is cleared. Test runs read it and leave it. ' +
+    'It cannot let the run make changes the task does not allow.'), box, actions);
+  card.append(editor);
+  box.focus();
+}
+
+async function act(b, call, message) {
+  b.disabled = true;
+  try {
+    const r = await call();
+    hooks.notice(message(r), 'info');
+    await renderList();
+  } catch (err) {
+    hooks.notice(err.body?.error || err.message, 'error');
+    b.disabled = false;
+  }
 }
 
 async function run(b, t, dryRun) {
@@ -449,6 +512,7 @@ async function renderRun(summary, task, back = null) {
     parts.push(para(`${transcript.taskName} · ${new Date(transcript.startedAt).toLocaleString()} · ${transcript.model}` +
       (transcript.dryRun ? ' · test run (changes simulated)' : '') + (transcript.emailed ? ' · emailed' : '') +
       (formatTokens(summary) ? ` · ${formatTokens(summary)}` : '')));
+    if (transcript.note) parts.push(para(`Note for this run: ${transcript.note}`));
     const report = div('msg assistant run-report');
     report.innerHTML = renderMarkdown(transcript.final || transcript.error || '(no report)');   // escape-first renderer
     parts.push(report);

@@ -187,7 +187,7 @@ public sealed class TaskInviteStore(DataStore db)
 
         foreach (var sql in new[]
                  {
-                     "UPDATE tasks SET enabled = 0, status = $code, updated_at = $now WHERE profile_id = $id",
+                     "UPDATE tasks SET enabled = 0, status = $code, next_note = NULL, next_note_at = NULL, updated_at = $now WHERE profile_id = $id",
                      """
                      UPDATE task_proposals SET status = 'denied', payload = NULL, decided_at = $now, read = 1
                      WHERE profile_id = $id AND status = 'pending'

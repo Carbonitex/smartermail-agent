@@ -161,6 +161,13 @@ public sealed class DataStore
         // 6: the profile's standing instructions for scheduled runs, sealed with DATA_KEY (the chat's copy is
         // in the browser-encrypted settings). NULL = none, or the owner keeps them to chats.
         "ALTER TABLE profiles ADD COLUMN task_instructions TEXT;",
+
+        // 7: a task's note for its next run, from its owner (sealed with DATA_KEY), and when it was set. A real
+        // run that completes clears it; NULL = none.
+        """
+        ALTER TABLE tasks ADD COLUMN next_note    TEXT;
+        ALTER TABLE tasks ADD COLUMN next_note_at INTEGER;
+        """,
     ];
 
     public DataStore(ServerOptions options, ILogger<DataStore> logger)

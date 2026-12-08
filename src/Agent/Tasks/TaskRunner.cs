@@ -38,7 +38,7 @@ public sealed class TaskRunner(
 
     public sealed record Transcript(
         int Version, string TaskName, string Prompt, string Model, bool DryRun, DateTimeOffset StartedAt,
-        string Stop, string? Final, IReadOnlyList<AgentLoop.Step> Steps, string? Error, bool Emailed);
+        string Stop, string? Final, IReadOnlyList<AgentLoop.Step> Steps, string? Error, bool Emailed, string? Note = null);
 
     /// <summary>Starts a run row and runs it. <paramref name="runId"/> is the row the caller already reported.</summary>
     /// <param name="seed">A condition task's probe evidence: the run's first tool result (never prompt text).</param>
@@ -57,6 +57,8 @@ public sealed class TaskRunner(
         var emailed = false;
         ApprovalQueue? approvals = null;
         ToolGate? gate = null;
+        string? note = null;
+        long? noteSetAt = null;
         var proposalsRecorded = false;
 
         try
@@ -104,6 +106,14 @@ public sealed class TaskRunner(
                 if (seed is not null)
                     prompt += "\n" + TriggerPrompt.Section(seed);
 
+                // The owner's note for the next run: every run sees it, a real run that completes uses it up.
+                (note, noteSetAt) = OpenNote(task);
+                var tail = string.Join("\n\n", new[]
+                {
+                    note is null ? null : TaskPrompt.Note(note, DateTimeOffset.FromUnixTimeMilliseconds(noteSetAt!.Value), zone),
+                    TaskPrompt.Instructions(OpenInstructions(profile!, task.Id)),
+                }.Where(s => s is not null));
+
                 result = await loop.RunAsync(key, definition.Model, prompt, definition.Prompt,
                     ApprovalNote.Inject(ToolsFor(accounts, gate.AllowedWrites), gate.ApprovalWrites),
                     async (name, arguments, ct) =>
@@ -115,7 +125,7 @@ public sealed class TaskRunner(
                     },
                     options.TaskMaxToolRounds, timeout.Token, sessionId: $"sma-task-run-{runId}",
                     analysis: options.TaskAnalysisModel is { } analysisModel ? new ArtifactAnalysis(analysisModel) : null,
-                    seed: seed?.ToLoopSeed(), promptTail: TaskPrompt.Instructions(OpenInstructions(profile!, task.Id)));
+                    seed: seed?.ToLoopSeed(), promptTail: tail.Length == 0 ? null : tail);
 
                 (status, code) = result.Stop switch
                 {
@@ -123,6 +133,9 @@ public sealed class TaskRunner(
                     "max_rounds" or "length" or "content_filter" => ("ok", result.Stop.ToUpperInvariant()),
                     _ => ("failed", result.ErrorCode ?? "ERROR"),
                 };
+
+                if (status == "ok" && !dryRun && noteSetAt is { } usedAt && tasks.ConsumeNote(task.Id, usedAt))
+                    logger.LogInformation("Task {Task}: the note for this run was used and cleared.", task.Id);
 
                 var approvalFooter = approvals.Finish(runId, gate, zone);
                 proposalsRecorded = true;
@@ -134,7 +147,7 @@ public sealed class TaskRunner(
 
                 tasks.FinishRun(runId, status, status == "ok" ? (code == "ok" ? null : code) : code, result.ToolCalls, gate.Writes,
                     result.PromptTokens, result.CompletionTokens,
-                    SealTranscript(profile!, runId, definition, dryRun, started, result, emailed));
+                    SealTranscript(profile!, runId, definition, dryRun, started, result, emailed, note));
                 return;
             }
             finally
@@ -250,6 +263,27 @@ public sealed class TaskRunner(
         return Encoding.UTF8.GetString(plaintext);
     }
 
+    /// <summary>
+    /// The task's note for its next run and when it was set, or (null, null). An unreadable note (another
+    /// DATA_KEY) is left out and left in place, like the standing instructions.
+    /// </summary>
+    private (string?, long?) OpenNote(TaskRow task)
+    {
+        var (sealedNote, setAt) = tasks.Note(task.Id);
+        if (sealedNote is null || setAt is null || registry.ServerSealer is not { } sealer)
+            return (null, null);
+        var plaintext = sealer.OpenString(sealedNote, ProfileCrypto.TaskNoteLabel, NoteContext(task.ProfileId, task.Id));
+        if (plaintext is null)
+        {
+            logger.LogWarning("Task {Task}: its note for this run could not be opened; running without it.", task.Id);
+            return (null, null);
+        }
+        return (Encoding.UTF8.GetString(plaintext), setAt);
+    }
+
+    /// <summary>The row context a task's note is sealed with.</summary>
+    public static string NoteContext(string profileId, string taskId) => $"{profileId}|{taskId}";
+
     /// <summary>The function list the model sees: every read the accounts allow, plus the allowlisted writes.</summary>
     private JsonArray ToolsFor(IReadOnlyList<Account> accounts, IReadOnlySet<string> allowedWrites)
     {
@@ -296,10 +330,11 @@ public sealed class TaskRunner(
     }
 
     private static string SealTranscript(
-        ProfileRow profile, string runId, TaskDefinition definition, bool dryRun, DateTimeOffset started, AgentLoop.Result result, bool emailed)
+        ProfileRow profile, string runId, TaskDefinition definition, bool dryRun, DateTimeOffset started, AgentLoop.Result result, bool emailed,
+        string? note = null)
     {
         var transcript = new Transcript(1, definition.Name, definition.Prompt, definition.Model, dryRun, started,
-            result.Stop, result.Final, result.Steps, result.ErrorMessage, emailed);
+            result.Stop, result.Final, result.Steps, result.ErrorMessage, emailed, note);
         var plaintext = JsonSerializer.SerializeToUtf8Bytes(transcript, Json);
         if (plaintext.Length > 256 * 1024)
         {

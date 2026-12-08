@@ -14,11 +14,14 @@ public static class ProfileInstructions
     /// Line endings as <c>\n</c>, control characters other than newline and tab removed, trimmed. Null when
     /// nothing is left; <paramref name="tooLong"/> when the cleaned text is over <see cref="MaxChars"/>.
     /// </summary>
-    public static string? Clean(string? text, out bool tooLong)
+    public static string? Clean(string? text, out bool tooLong) => Clean(text, MaxChars, out tooLong);
+
+    /// <summary><see cref="Clean(string?, out bool)"/> with another cap (a task's note for its next run).</summary>
+    public static string? Clean(string? text, int maxChars, out bool tooLong)
     {
         var normalized = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
         var cleaned = new string(normalized.Where(c => c is '\n' or '\t' || !char.IsControl(c)).ToArray()).Trim();
-        tooLong = cleaned.Length > MaxChars;
+        tooLong = cleaned.Length > maxChars;
         return cleaned.Length == 0 || tooLong ? null : cleaned;
     }
 

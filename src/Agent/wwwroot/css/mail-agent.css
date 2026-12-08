@@ -730,3 +730,9 @@ dialog.code-modal { width: min(520px, calc(100vw - 24px)); }
 .local-confirm.destructive .local-confirm-note { color: var(--red); font-weight: 600; }
 .local-confirm .approval-args { margin-top: 0; }
 .local-confirm-actions { display: flex; gap: 8px; margin-top: 10px; }
+
+/* scheduled_task_set_note: the model's draft, editable until Save (chat.js confirmNoteCard); also the Tasks dialog's note */
+.note-confirm .note-text, .task-note textarea { width: 100%; resize: vertical; font-size: .84rem; }
+.note-current { margin: 0 0 6px; font-size: .8rem; color: var(--text-faint); white-space: pre-wrap; }
+.note-count { font-size: .72rem; color: var(--text-faint); text-align: right; }
+.task-note { margin-top: 6px; padding: 6px 8px; border-left: 2px solid oklch(75% 0.12 80 / 0.55); font-size: .84rem; white-space: pre-wrap; }

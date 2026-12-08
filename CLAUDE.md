@@ -844,6 +844,27 @@ characters other than newline and tab removed, trimmed). Edited under Profile �
   no or rejected key, account removed / no longer delegated / unreadable) pause the task at once,
   others after three in a row. Logs carry the task id, outcome and counts (incl. prompt and cached
   tokens), never prompts or results.
+- **Pause / skip / next-run note** (`TasksController`): `POST /api/tasks/{id}/pause` → `TaskView` (off,
+  `next_run_at` NULL; no invite needed; resuming goes through `PUT`). `POST /api/tasks/{id}/skip` →
+  `{ skipped, task }`: an enabled cron task's `next_run_at` moves to the occurrence after
+  (`409 TASK_NOT_SCHEDULED` paused or condition task, `409 TASK_CHANGED` claimed / edited meanwhile).
+  `PUT /api/tasks/{id}/note { text }` → `TaskView` with `note: { text, setAt }`: cleaned like standing
+  instructions, ≤ 1,000 (`TaskPrompt.MaxNoteChars`, `400 NOTE_TOO_LONG`), empty clears, sealed with
+  `DATA_KEY` (`sma-task-note-v1`, context `profileId|taskId`) in `tasks.next_note` / `next_note_at`
+  (migration 7); setting needs task access (`403 TASKS_NOT_INVITED`), `409 NOTE_NOT_USED` on an
+  alert-only condition task. `TaskRunner` puts it in `promptTail` before the standing instructions
+  (`TaskPrompt.Note`, framed as narrowing only; no gate reads it), records it in the transcript
+  (`note`), and clears it after a non-test `ok` run only if `next_note_at` is unchanged
+  (`TaskStore.ConsumeNote`), so a note replaced mid-run waits for the next one. Revoking task access
+  clears notes. Never logged.
+- **Chat task tools** (`js/task-tools.js`): runTurn `localTools`, offered with `TASK_PROMPT_LINES`
+  (`buildSystemPrompt({ scheduledTasks })`) in a profile session with tasks on, never to the local
+  model. Reads: `scheduled_tasks_list`, `scheduled_task_results` (reports opened with the profile keys),
+  `scheduled_task_approvals`. Narrowing writes: `scheduled_task_pause`, `scheduled_task_skip_next_run`,
+  `scheduled_task_deny_approval`. `scheduled_task_set_note` saves only from `confirmNoteCard` in
+  `chat.js` (editable; Save / Cancel; Stop cancels), and the model is told the text actually saved. No
+  tool creates, edits, resumes, deletes or approves: one injected email must not become standing
+  unattended authority. Pinned in `dev/test/task-tools.test.mjs`.
 - **History**: `TaskStore.PreviousRuns` gives `TaskPrompt` the start of the last non-test `ok` run and
   the latest non-test run if it failed after that; test runs and running runs never count, "Run now"
   does. The runs list shows prompt / completion tokens.

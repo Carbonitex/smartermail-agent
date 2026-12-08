@@ -159,6 +159,75 @@ public sealed class TaskStore(DataStore db)
         return cmd.ExecuteNonQuery() == 1;
     }
 
+    /// <summary>Turns a task off (its owner paused it). Its definition, note and runs stay.</summary>
+    public bool Pause(string profileId, string id)
+    {
+        using var c = db.Open();
+        using var cmd = c.Command(
+            "UPDATE tasks SET enabled = 0, next_run_at = NULL, updated_at = $now WHERE id = $id AND profile_id = $p",
+            ("$now", DataStore.Now()), ("$id", id), ("$p", profileId));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    /// <summary>
+    /// Moves an enabled task's next run from <paramref name="expectedNextRunAt"/> to <paramref name="newNextRunAt"/>.
+    /// False if the task changed meanwhile (claimed by the scheduler, edited, paused).
+    /// </summary>
+    public bool Skip(string profileId, string id, long expectedNextRunAt, long newNextRunAt)
+    {
+        using var c = db.Open();
+        using var cmd = c.Command(
+            "UPDATE tasks SET next_run_at = $new, updated_at = $now WHERE id = $id AND profile_id = $p AND enabled = 1 AND next_run_at = $expected",
+            ("$new", newNextRunAt), ("$now", DataStore.Now()), ("$id", id), ("$p", profileId), ("$expected", expectedNextRunAt));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    /// <summary>Sets (sealed) or clears (null) a task's note for its next run.</summary>
+    public bool SetNote(string profileId, string id, string? sealedNote)
+    {
+        using var c = db.Open();
+        using var cmd = c.Command(
+            "UPDATE tasks SET next_note = $note, next_note_at = $at, updated_at = $now WHERE id = $id AND profile_id = $p",
+            ("$note", sealedNote), ("$at", sealedNote is null ? null : DataStore.Now()), ("$now", DataStore.Now()),
+            ("$id", id), ("$p", profileId));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    /// <summary>A task's sealed note for its next run and when it was set, or (null, null).</summary>
+    public (string? Sealed, long? SetAt) Note(string id)
+    {
+        using var c = db.Open();
+        using var cmd = c.Command("SELECT next_note, next_note_at FROM tasks WHERE id = $id", ("$id", id));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? (r.StringOrNull(0), r.Int64OrNull(1)) : (null, null);
+    }
+
+    /// <summary>Every task of a profile that has a note: task id → (sealed note, set at).</summary>
+    public IReadOnlyDictionary<string, (string Sealed, long SetAt)> Notes(string profileId)
+    {
+        using var c = db.Open();
+        using var cmd = c.Command(
+            "SELECT id, next_note, next_note_at FROM tasks WHERE profile_id = $p AND next_note IS NOT NULL", ("$p", profileId));
+        using var r = cmd.ExecuteReader();
+        var notes = new Dictionary<string, (string, long)>(StringComparer.Ordinal);
+        while (r.Read())
+            notes[r.GetString(0)] = (r.GetString(1), r.Int64OrNull(2) ?? 0);
+        return notes;
+    }
+
+    /// <summary>
+    /// Clears the note a run used, unless its owner replaced or cleared it while the run was going
+    /// (<paramref name="setAt"/> no longer matches): a newer note waits for the run after.
+    /// </summary>
+    public bool ConsumeNote(string id, long setAt)
+    {
+        using var c = db.Open();
+        using var cmd = c.Command(
+            "UPDATE tasks SET next_note = NULL, next_note_at = NULL WHERE id = $id AND next_note_at = $at",
+            ("$id", id), ("$at", setAt));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
     // ---- runs ----
 
     public void StartRun(TaskRunRow run)

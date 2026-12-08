@@ -14,7 +14,7 @@ import * as resume from './resume.js';
 import * as profile from './profile.js';
 import {
   initProfileUi, usesProfiles, renderLoginPanel, renderOffer, renderMenu as renderProfileMenu,
-  closePopover as closeProfilePopover
+  closePopover as closeProfilePopover, loadView, currentView
 } from './profile-ui.js';
 import { initTasks, renderTasksButton, refreshBadge as refreshTasksBadge } from './tasks.js';
 import { storage, DEFAULT_MODEL } from './storage.js';
@@ -26,11 +26,14 @@ import {
 import { ArtifactStore, ANALYZE_RESULT_TOOL, ARTIFACT_THRESHOLD, DEFAULT_ANALYSIS_MODEL, formatSize } from './artifacts.js';
 import { runAnalyzeResult } from './subagent.js';
 import { argumentsTable } from './approvals.js';   // local model: the write gate's card
+import { TASK_TOOLS, createTaskTools, isTaskToolWrite, MAX_NOTE } from './task-tools.js';
 // EXPERIMENTAL in-browser model: every use in this file is marked "local model".
 import * as localModel from './local-model-ui.js';
 
 /** analyze_result as sent to OpenRouter: one object, so every request serialises it identically. */
 const ANALYZE_RESULT_FUNCTION = toolsToOpenAI([ANALYZE_RESULT_TOOL])[0];
+/** The scheduled-task tools (task-tools.js), likewise built once. */
+const TASK_FUNCTIONS = toolsToOpenAI(TASK_TOOLS);
 
 /* ------------------------------------------------------------------ state */
 
@@ -788,7 +791,7 @@ function conversationId() {
 /** The system prompt for the current accounts and Tools-menu selection. */
 function systemPrompt() {
   return buildSystemPrompt(state.session,
-    { disabledCategories: presentDisabled(), artifacts: analysisActive(), instructions: storage.instructions });
+    { disabledCategories: presentDisabled(), artifacts: analysisActive(), instructions: storage.instructions, scheduledTasks: taskToolsActive() });
 }
 
 /** Swap the system prompt in place: the conversation after it is untouched. */
@@ -1359,9 +1362,123 @@ function analysisOn() { return !storage.analysisOff; }
 function analysisActive() { return analysisOn() && !localModel.isLocalModel(currentModel()); }
 function analysisModel() { return storage.analysisModel || state.analysisDefaults.model; }
 
-/** The tools sent with a turn: the server's (after the Tools menu), plus analyze_result at the end when on. */
+/**
+ * The scheduled-task tools: a profile session on a server with tasks, and never
+ * the local model (its context is small and it would need the note card's gate too).
+ */
+function taskToolsActive() {
+  return !!(state.session && state.session.profile && profile.tasksEnabled() && !localModel.isLocalModel(currentModel()));
+}
+
+/**
+ * The tools sent with a turn: the server's (after the Tools menu), then the
+ * scheduled-task tools, then analyze_result at the end when on. Each part is a
+ * fixed list, so the prefix stays byte-stable between rounds.
+ */
 function turnTools() {
-  return analysisActive() && state.tools.length ? [...state.tools, ANALYZE_RESULT_FUNCTION] : state.tools;
+  if (!state.tools.length) return state.tools;
+  return [
+    ...state.tools,
+    ...(taskToolsActive() ? TASK_FUNCTIONS : []),
+    ...(analysisActive() ? [ANALYZE_RESULT_FUNCTION] : [])
+  ];
+}
+
+/** runTurn localTools for the scheduled-task tools, bound to this turn's tool cards and Stop. */
+function taskLocalTools(cards, signal) {
+  const view = async () => currentView() || await loadView();
+  let ref = null;   // the tool card of the call being handled (the note card goes inside it)
+  const handlers = createTaskTools({
+    api,
+    openTranscript: async (run) => profile.openTranscript(await view(), run),
+    openProposal: async (p) => {
+      const v = await view();
+      return profile.openSealedJson(v, p.display, `task-proposal|${v.id}|${p.id}`);
+    },
+    confirmNote: (info) => confirmNoteCard(info, ref, signal),
+    onChange: () => { refreshTasksBadge(); }
+  });
+  const bound = {};
+  for (const [name, fn] of Object.entries(handlers)) {
+    bound[name] = (args, call) => {
+      ref = cards.get(call && call.id) || null;
+      return fn(args || {});
+    };
+  }
+  return bound;
+}
+
+/**
+ * The note card, inside the scheduled_task_set_note tool card: the task, when
+ * it next runs, the note it replaces, and the model's draft in an editable box.
+ * Nothing is saved until Save. Resolves { outcome: 'save' | 'cancel', text }.
+ * Neither button takes focus, so an Enter meant for the message box saves nothing.
+ */
+function confirmNoteCard({ task, text, current }, ref, signal) {
+  const host = ref ? ref.body : el.messages;
+  if (ref) ref.card.classList.add('open', 'local-confirm');
+  const wrap = document.createElement('div');
+  wrap.className = 'tool-section note-confirm';
+  const label = document.createElement('div');
+  label.className = 'tool-label';
+  label.textContent = 'Note for the next run';
+  const info = document.createElement('p');
+  info.className = 'local-confirm-note';
+  const when = task.enabled && task.nextRunAt ? `next runs ${new Date(task.nextRunAt).toLocaleString()}` : 'not scheduled right now';
+  info.textContent = `"${task.definition?.name || 'Task'}" (${when}) will read this note once, then it is cleared. ` +
+    'Edit it if you like. It cannot let the task make changes it does not already allow.';
+  wrap.append(label, info);
+  if (current) {
+    const old = document.createElement('p');
+    old.className = 'note-current';
+    old.textContent = `Replaces: ${current}`;
+    wrap.append(old);
+  }
+  const box = document.createElement('textarea');
+  box.className = 'note-text';
+  box.rows = 3;
+  box.maxLength = MAX_NOTE;
+  box.value = text;
+  const count = document.createElement('div');
+  count.className = 'note-count';
+  const recount = () => { count.textContent = `${box.value.length} / ${MAX_NOTE}`; };
+  box.addEventListener('input', recount);
+  recount();
+  const actions = document.createElement('div');
+  actions.className = 'local-confirm-actions';
+  wrap.append(box, count, actions);
+  host.appendChild(wrap);
+  scroll();
+
+  return new Promise((resolve) => {
+    let done = false;
+    const settle = (outcome) => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      actions.remove();
+      box.readOnly = true;
+      if (ref) ref.card.classList.remove('local-confirm');
+      resolve({ outcome, text: box.value });
+    };
+    const onAbort = () => settle('cancel');
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'btn btn-small btn-primary';
+    save.textContent = 'Save note';
+    save.addEventListener('click', () => settle('save'));
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'btn btn-small';
+    cancel.textContent = 'Cancel';
+    cancel.title = 'Nothing is saved; the model is told you did not save it';
+    cancel.addEventListener('click', () => settle('cancel'));
+    actions.append(save, cancel);
+    if (signal) {
+      if (signal.aborted) return settle('cancel');
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
 }
 
 function renderAnalysisSettings() {
@@ -2030,7 +2147,10 @@ async function drive() {
   try {
     // analyze_result never reaches the server: it runs here, on this tab's artifacts.
     let callTool = (name, args) => api.callTool(name, args);
-    let localTools = { [ANALYZE_RESULT_TOOL.name]: (args, call) => analyzeLocally(args, call, cards, controller.signal) };
+    let localTools = {
+      [ANALYZE_RESULT_TOOL.name]: (args, call) => analyzeLocally(args, call, cards, controller.signal),
+      ...(taskToolsActive() ? taskLocalTools(cards, controller.signal) : {})
+    };
     let streamImpl;
     let ui = {
       onUsage(round) { state.usage = addUsage(state.usage, round); },
@@ -2073,7 +2193,7 @@ async function drive() {
       // work?", the model must not re-run it. The full list, so a switched-off group still counts.
       isWrite: (name) => {
         const t = state.toolList.find((x) => x && x.name === name);
-        return t ? t.write === true : undefined;
+        return t ? t.write === true : isTaskToolWrite(name);
       },
       localTools,
       artifacts: analysisActive() ? state.artifacts : null,

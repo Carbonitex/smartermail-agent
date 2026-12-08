@@ -405,6 +405,21 @@ export function runTask(id, dryRun) {
   return request('/tasks/' + encodeURIComponent(id) + '/run', { method: 'POST', body: { dryRun: !!dryRun } });
 }
 
+/** POST /api/tasks/{id}/pause → the task view, turned off (definition untouched). */
+export function pauseTask(id) {
+  return request('/tasks/' + encodeURIComponent(id) + '/pause', { method: 'POST' });
+}
+
+/** POST /api/tasks/{id}/skip → { skipped, task }: the next scheduled run moves to the one after. 409 TASK_NOT_SCHEDULED / TASK_CHANGED. */
+export function skipTaskRun(id) {
+  return request('/tasks/' + encodeURIComponent(id) + '/skip', { method: 'POST' });
+}
+
+/** PUT /api/tasks/{id}/note { text } → the task view: the note for its next run; empty or null clears it. */
+export function setTaskNote(id, text) {
+  return request('/tasks/' + encodeURIComponent(id) + '/note', { method: 'PUT', body: { text: text || null } });
+}
+
 /** GET /api/tasks/runs → newest first, without transcripts. */
 export function taskRuns(taskId) {
   return request('/tasks/runs' + (taskId ? '?taskId=' + encodeURIComponent(taskId) : ''));

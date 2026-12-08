@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Agent (server mode): steer scheduled tasks from the chat. In a profile session the chat can list
+  tasks, read recent results and changes waiting for approval, pause a task, skip its next run, deny a
+  waiting change, and leave a note for a task's next run. A drafted note waits on an editable card
+  until you save it. Creating, editing, resuming and approving stay in the Tasks dialog. The Tasks
+  dialog gains **Skip next**, **Pause** and **Note for next run**. The note is sealed with `DATA_KEY`,
+  read once by the next run that completes (test runs leave it), and shown in that run's result.
+  New endpoints: `POST /api/tasks/{id}/pause`, `POST /api/tasks/{id}/skip`, `PUT /api/tasks/{id}/note`.
+
 - Agent (experimental): an in-browser model. "Local · LFM3 1.7B" in the model picker (or "No key?
   Try the in-browser model" at sign-in) runs LiquidAI LFM3-1.7B on your GPU through Transformers.js
   and WebGPU, with no OpenRouter key. The model (~1.4–1.7 GB) downloads once and is cached by the

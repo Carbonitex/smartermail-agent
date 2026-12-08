@@ -114,6 +114,20 @@ Safety rules, enforced by the server rather than the prompt:
 - Three failed runs in a row pause a task; a rejected sign-in or OpenRouter key pauses it at once.
 - `TASKS_ENABLED=false` switches tasks off for the whole instance; each profile can pause its own.
 
+### Steering a task from the chat
+
+Each task card has **Skip next** (one scheduled occurrence), **Pause**, and **Note for next run**: text the
+next run reads once with its prompt, e.g. *leave out the follow-up with Dana this time*. A run that
+completes clears the note; a **Test run** reads it and leaves it. The note shapes what the run looks at
+and reports; it cannot let the run make a change the task does not already allow.
+
+The chat can do the same in a profile session. Ask it about a task ("don't bother with tomorrow's
+follow-up") and it can list your tasks, read their recent results and the changes waiting for approval,
+pause a task, skip its next run, deny a waiting change, or draft a note. A note it drafts appears on a
+card in the chat where you can edit it, and nothing is saved until you click **Save note**. The chat
+cannot create, edit, resume or delete a task, or approve a change: those stay in the Tasks dialog. These
+tools are not offered to the in-browser model.
+
 ### Invite-only tasks (`TASKS_ACCESS=invite`)
 
 A delegated account is a sign-in the server can use on its own, so on a public instance you may want

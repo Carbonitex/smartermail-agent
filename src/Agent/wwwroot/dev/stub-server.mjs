@@ -886,6 +886,27 @@ async function fakeCompletions(res, body, s) {
     return res.end();
   }
 
+  // Scheduled-task tools (task-tools.js, profile sessions): "follow-up" lists the tasks, then drafts a
+  // note for the first one's next run, which waits on the chat's note card.
+  const offered = new Set((body.tools || []).map((t) => t.function && t.function.name));
+  if (/follow.?up|scheduled/i.test(text) && offered.has('scheduled_tasks_list')) {
+    const listed = [...messages].reverse().find((m) => m.role === 'tool' && String(m.content).startsWith('{"tasks":'));
+    if (!used.has('scheduled_tasks_list')) {
+      sse(res, delta({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_tasks', type: 'function', function: { name: 'scheduled_tasks_list', arguments: '{}' } }] }));
+      sse(res, delta({}, 'tool_calls'));
+    } else if (!used.has('scheduled_task_set_note') && listed && JSON.parse(listed.content).tasks.length) {
+      const first = JSON.parse(listed.content).tasks[0];
+      sse(res, delta({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_note', type: 'function', function: { name: 'scheduled_task_set_note', arguments: JSON.stringify({ taskId: first.id, note: 'Leave out the follow-up with Dana this time; it is handled.' }) } }] }));
+      sse(res, delta({}, 'tool_calls'));
+    } else {
+      const last = [...messages].reverse().find((m) => m.role === 'tool');
+      sse(res, delta({ role: 'assistant', content: `Done: ${String(last ? last.content : '').slice(0, 300)}` }));
+      sse(res, delta({}, 'stop'));
+    }
+    res.write('data: [DONE]\n\n');
+    return res.end();
+  }
+
   const wantsSend = /send/i.test(text) && !used.has('send_email');
   const wantsSpool = /spool|stuck/i.test(text);
 

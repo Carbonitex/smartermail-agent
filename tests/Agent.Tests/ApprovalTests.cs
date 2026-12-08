@@ -1140,6 +1140,108 @@ public sealed class ApprovalQueueTests : IDisposable
         Assert.Equal("PROPOSAL_NOT_FOUND", nf.GetProperty("code").GetString());
     }
 
+    // --------------------------------------------- pause, skip, next-run note (the chat's task tools use these)
+
+    [Fact]
+    public async Task Pause_and_skip_move_the_schedule_and_need_no_definition()
+    {
+        var p = await CreateProfileAsync();
+        var taskId = await CreateTaskAsync(p);
+        var tasks = Service<TaskStore>();
+        var next = tasks.Get(p.ProfileId, taskId)!.NextRunAt!.Value;
+
+        var (status, body) = await Send(HttpMethod.Post, $"/api/tasks/{taskId}/skip", p.Cookie);
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(next), body.GetProperty("skipped").GetDateTimeOffset());
+        Assert.Equal(next + 86_400_000, tasks.Get(p.ProfileId, taskId)!.NextRunAt);    // daily at 07:00: the day after
+        Assert.Equal(next + 86_400_000, body.GetProperty("task").GetProperty("nextRunAt").GetDateTimeOffset().ToUnixTimeMilliseconds());
+
+        (status, body) = await Send(HttpMethod.Post, $"/api/tasks/{taskId}/pause", p.Cookie);
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.False(body.GetProperty("enabled").GetBoolean());
+        Assert.Null(tasks.Get(p.ProfileId, taskId)!.NextRunAt);
+        Assert.NotNull(body.GetProperty("definition").GetProperty("name").GetString());   // the definition is untouched
+
+        (status, body) = await Send(HttpMethod.Post, $"/api/tasks/{taskId}/skip", p.Cookie);
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("TASK_NOT_SCHEDULED", body.GetProperty("code").GetString());
+
+        Assert.Equal(HttpStatusCode.NotFound, (await Send(HttpMethod.Post, "/api/tasks/nope/pause", p.Cookie)).Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await Send(HttpMethod.Put, "/api/tasks/nope/note", p.Cookie, new { text = "x" })).Status);
+
+        // Another profile's task is not found; an MCP token never gets this far.
+        var other = await CreateProfileAsync("bob@example.com");
+        Assert.Equal(HttpStatusCode.NotFound, (await Send(HttpMethod.Post, $"/api/tasks/{taskId}/pause", other.Cookie)).Status);
+    }
+
+    [Fact]
+    public async Task A_note_is_sealed_shown_to_its_owner_seen_by_a_test_run_and_used_up_by_a_real_one()
+    {
+        var p = await CreateProfileAsync();
+        Assert.Equal(HttpStatusCode.OK, (await Send(HttpMethod.Put, "/api/profile/task-key", p.Cookie, new { key = "sk-or-test" })).Status);
+        var taskId = await CreateTaskAsync(p);
+
+        var (status, body) = await Send(HttpMethod.Put, $"/api/tasks/{taskId}/note", p.Cookie, new { text = new string('x', TaskPrompt.MaxNoteChars + 1) });
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("NOTE_TOO_LONG", body.GetProperty("code").GetString());
+
+        (status, body) = await Send(HttpMethod.Put, $"/api/tasks/{taskId}/note", p.Cookie, new { text = "  Skip the follow-up with Dana.\r\n" });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("Skip the follow-up with Dana.", body.GetProperty("note").GetProperty("text").GetString());
+        Assert.DoesNotContain("Dana", Encoding.UTF8.GetString(DatabaseBytes()));                // sealed at rest
+        var listed = (await Send(HttpMethod.Get, "/api/tasks", p.Cookie)).Body.GetProperty("tasks")[0];
+        Assert.Equal("Skip the follow-up with Dana.", listed.GetProperty("note").GetProperty("text").GetString());
+
+        var scheduler = Service<TaskRunScheduler>();
+        var tasks = Service<TaskStore>();
+
+        // A test run reads the note and leaves it for the real run.
+        _llm.Final("Test: left Dana out.");
+        Assert.True(scheduler.RunNow(tasks.Get(p.ProfileId, taskId)!, dryRun: true, out var testRun));
+        await scheduler.WhenIdleAsync();
+        var system = _llm.Requests[^1]["messages"]![0]!["content"]!.GetValue<string>();
+        Assert.Contains("# A note from the user for this run", system);
+        Assert.Contains("Skip the follow-up with Dana.", system);
+        Assert.NotNull(tasks.Note(taskId).Sealed);
+
+        // A real run uses it, records it in the transcript, and clears it.
+        _llm.Final("Left Dana out, as asked.");
+        Assert.True(scheduler.RunNow(tasks.Get(p.ProfileId, taskId)!, dryRun: false, out var runId));
+        await scheduler.WhenIdleAsync();
+        Assert.Equal("ok", tasks.Run(p.ProfileId, runId)!.Status);
+        Assert.Contains("Skip the follow-up with Dana.", _llm.Requests[^1]["messages"]![0]!["content"]!.GetValue<string>());
+        Assert.Equal("Skip the follow-up with Dana.",
+            Open(p, tasks.Run(p.ProfileId, runId)!.Transcript!, TaskRunner.RunContext(p.ProfileId, runId)).GetProperty("note").GetString());
+        Assert.Null(tasks.Note(taskId).Sealed);
+        Assert.False((await Send(HttpMethod.Get, "/api/tasks", p.Cookie)).Body.GetProperty("tasks")[0].TryGetProperty("note", out var gone)
+                     && gone.ValueKind != JsonValueKind.Null);
+
+        // The run after has no note section.
+        _llm.Final("Nothing new.");
+        Assert.True(scheduler.RunNow(tasks.Get(p.ProfileId, taskId)!, dryRun: false, out _));
+        await scheduler.WhenIdleAsync();
+        Assert.DoesNotContain("A note from the user", _llm.Requests[^1]["messages"]![0]!["content"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task A_note_replaced_during_a_run_waits_for_the_next_one_and_empty_text_clears_it()
+    {
+        var p = await CreateProfileAsync();
+        var taskId = await CreateTaskAsync(p);
+        var tasks = Service<TaskStore>();
+
+        await Send(HttpMethod.Put, $"/api/tasks/{taskId}/note", p.Cookie, new { text = "first" });
+        var (_, setAt) = tasks.Note(taskId);
+        Sql("UPDATE tasks SET next_note_at = next_note_at + 1 WHERE id = $id", ("$id", taskId));   // replaced meanwhile
+        Assert.False(tasks.ConsumeNote(taskId, setAt!.Value));
+        Assert.NotNull(tasks.Note(taskId).Sealed);
+
+        var (status, body) = await Send(HttpMethod.Put, $"/api/tasks/{taskId}/note", p.Cookie, new { text = "  " });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(JsonValueKind.Null, body.GetProperty("note").ValueKind);
+        Assert.Null(tasks.Note(taskId).Sealed);
+    }
+
     private void Sql(string sql, params (string, object?)[] parameters)
     {
         using var c = Service<DataStore>().Open();

@@ -311,7 +311,7 @@ export async function handle(ctx) {
 
   // Invite-only: everything that sets up or runs a task (or approves a change) waits for a code.
   if (!granted(profile) && method !== 'GET' && method !== 'DELETE' &&
-      !/^\/tasks\/(runs\/[^/]+\/read|proposals\/[^/]+\/(deny|read)|proposals\/deny)$/.test(p)) {
+      !/^\/tasks\/(runs\/[^/]+\/read|proposals\/[^/]+\/(deny|read)|proposals\/deny|[^/]+\/(pause|skip))$/.test(p)) {
     return json(res, 403, notInvited), true;
   }
 
@@ -353,6 +353,30 @@ export async function handle(ctx) {
       res.writeHead(204);
       res.end();
       return true;
+    }
+  }
+  // Pause, skip the next run, the note for the next run (the chat's task tools and the dialog).
+  const act = /^\/tasks\/([^/]+)\/(pause|skip|note)$/.exec(p);
+  if (act) {
+    const t = profile.tasks.get(decodeURIComponent(act[1]));
+    if (!t) return json(res, 404, { error: 'No such task.', code: 'TASK_NOT_FOUND' }), true;
+    if (act[2] === 'pause' && method === 'POST') { t.enabled = false; return json(res, 200, taskView(t)), true; }
+    if (act[2] === 'skip' && method === 'POST') {
+      if (!t.enabled || t.definition.trigger) {
+        return json(res, 409, { error: 'Only an enabled task on a schedule has a next run to skip. Pause a condition-triggered task instead.', code: 'TASK_NOT_SCHEDULED' }), true;
+      }
+      const skipped = taskView(t).nextRunAt;
+      t.skips = (t.skips || 0) + 1;
+      return json(res, 200, { skipped, task: taskView(t) }), true;
+    }
+    if (act[2] === 'note' && method === 'PUT') {
+      const text = String(body.text ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim();
+      if (text.length > 1000) return json(res, 400, { error: 'A note can be at most 1000 characters.', code: 'NOTE_TOO_LONG' }), true;
+      if (text && t.definition.trigger?.action === 'alert') {
+        return json(res, 409, { error: 'This task only sends an alert; no model reads a note.', code: 'NOTE_NOT_USED' }), true;
+      }
+      t.note = text ? { text, setAt: new Date().toISOString() } : null;
+      return json(res, 200, taskView(t)), true;
     }
   }
   const rn = /^\/tasks\/([^/]+)\/run$/.exec(p);
@@ -477,7 +501,8 @@ function nextRun() { const d = new Date(); d.setUTCDate(d.getUTCDate() + 1); d.s
 
 const taskView = (t) => ({
   id: t.id, enabled: t.enabled, status: t.status, consecutiveFailures: 0,
-  nextRunAt: t.enabled && !t.definition.trigger ? nextRun() : null, lastRunAt: t.lastRunAt, definition: t.definition,
+  nextRunAt: t.enabled && !t.definition.trigger ? new Date(Date.parse(nextRun()) + (t.skips || 0) * 86400000).toISOString() : null,
+  lastRunAt: t.lastRunAt, definition: t.definition, note: t.note || null,
   trigger: t.definition.trigger ? {
     nextProbeAt: new Date(Date.now() + t.definition.trigger.everyMinutes * 60000).toISOString(),
     lastProbeAt: t.probe?.lastProbeAt || null, lastValue: t.probe?.lastValue ?? null, probeFailures: 0, firesToday: 0
@@ -545,8 +570,9 @@ function startRun(profile, t, trigger, dryRun, seed = null) {
           `${seed?.evaluation.value ? 'condition met' : 'condition checked (not met)'}\n\nCondition: ${seed?.evaluation.description || ''}\n\n` +
           (seed?.evaluation.matched || []).map((m, i) => `${i + 1}. ${m.path}\n   ${JSON.stringify(m.value)}`).join('\n')
         : `**${t.definition.name}**\n\n- One unread message: *Invoice 1042* from billing@example.com.\n- Nothing needs an answer today.`,
-      steps, error: null, emailed: !!t.definition.emailAccountId && !dryRun
+      steps, error: null, emailed: !!t.definition.emailAccountId && !dryRun, note: t.note?.text || null
     };
+    if (t.note && !dryRun) t.note = null;   // a real run uses the note up
     run.transcript = await sealToPublicKey(Buffer.from(JSON.stringify(transcript)), profile.publicKey, `task-run|${profile.id}|${run.id}`);
     run.status = 'ok';
     run.finishedAt = new Date().toISOString();

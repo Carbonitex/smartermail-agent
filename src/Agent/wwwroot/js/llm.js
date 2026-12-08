@@ -10,6 +10,7 @@
  */
 
 import { isArtifactStub } from './artifacts.js';
+import { TASK_PROMPT_LINES } from './task-tools.js';
 
 export const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 export const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
@@ -283,9 +284,11 @@ export function sessionAccounts(sessionInfo) {
  * `disabledCategories` are the tool groups switched off in the Tools menu, so
  * the model can say why it cannot do something instead of guessing.
  * `instructions` are the profile's standing instructions, added last.
+ * `scheduledTasks`: the scheduled-task tools are offered (task-tools.js), so
+ * the model is told what they are and which changes it may make with them.
  */
-export function buildSystemPrompt(sessionInfo, { now = new Date(), disabledCategories = [], artifacts = false, instructions = '' } = {}) {
-  const prompt = basePrompt(sessionInfo, now, disabledCategories, artifacts);
+export function buildSystemPrompt(sessionInfo, { now = new Date(), disabledCategories = [], artifacts = false, instructions = '', scheduledTasks = false } = {}) {
+  const prompt = basePrompt(sessionInfo, now, disabledCategories, artifacts, scheduledTasks);
   const section = instructionsSection(instructions);
   return section ? `${prompt}\n\n${section}` : prompt;
 }
@@ -318,14 +321,15 @@ export function instructionsSection(text) {
   ].join('\n');
 }
 
-function basePrompt(sessionInfo, now, disabledCategories, artifacts) {
+function basePrompt(sessionInfo, now, disabledCategories, artifacts, scheduledTasks) {
   const accounts = sessionAccounts(sessionInfo);
   const off = [...(disabledCategories || [])];
   const offLines = [
     ...(off.length
       ? ['', '# Switched-off tool groups', `- The user has switched these tool groups off in the Tools menu, so their tools are not available to you: ${off.join(', ')}. If a request needs one, say so and ask them to switch it back on.`]
       : []),
-    ...(artifacts ? ['', ...ARTIFACT_PROMPT_LINES] : [])
+    ...(artifacts ? ['', ...ARTIFACT_PROMPT_LINES] : []),
+    ...(scheduledTasks ? ['', ...TASK_PROMPT_LINES] : [])
   ];
 
   if (accounts.length <= 1 && (!accounts[0] || accounts[0].role === 'User' || !accounts[0].role)) {

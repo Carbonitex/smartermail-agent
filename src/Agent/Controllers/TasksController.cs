@@ -36,9 +36,14 @@ public sealed class TasksController(
 
     public sealed record RunRequest(bool DryRun);
 
+    public sealed record NoteRequest(string? Text);
+
+    /// <summary>The owner's note for the task's next run (opened for them: they wrote it).</summary>
+    public sealed record NoteView(string? Text, DateTimeOffset SetAt);
+
     public sealed record TaskView(
         string Id, bool Enabled, string Status, int ConsecutiveFailures, DateTimeOffset? NextRunAt, DateTimeOffset? LastRunAt,
-        TaskDefinition? Definition, TriggerStatus? Trigger = null);
+        TaskDefinition? Definition, TriggerStatus? Trigger = null, NoteView? Note = null);
 
     public sealed record RunView(
         string Id, string TaskId, DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, string Status, bool DryRun, string Trigger,
@@ -53,10 +58,11 @@ public sealed class TasksController(
 
         var status = Triggers?.Status(profileId, DataStore.Now());
         var prober = services.GetService<TriggerProber>();
+        var notes = tasks.Notes(profileId);
         var list = tasks.ForProfile(profileId)
             .Select(t => View(t, sealer, status?.GetValueOrDefault(t.Id) is { } s
                 ? s with { Deferrals = prober?.Deferrals(t.Id) ?? 0 }
-                : null))
+                : null, notes))
             .ToList();
         return Ok(new { tasks = list, unread = tasks.UnreadCount(profileId), pending = services.GetRequiredService<ProposalStore>().PendingCount(profileId) });
     }
@@ -83,7 +89,7 @@ public sealed class TasksController(
             NextRun(definition, request.Enabled), "ok", 0, null, now, now));
         AfterSave(profileId, id, definition);
         logger.LogInformation("Task {Task} created.", id);
-        return Ok(View(tasks.Get(profileId, id)!, sealer, Triggers?.Status(profileId, now).GetValueOrDefault(id)));
+        return Ok(Current(profileId, id, sealer));
     }
 
     [HttpPut("{id}")]
@@ -104,7 +110,90 @@ public sealed class TasksController(
 
         tasks.Update(profileId, id, request.Enabled, definition.Seal(sealer, profileId, id), NextRun(definition, request.Enabled), "ok");
         AfterSave(profileId, id, definition);
-        return Ok(View(tasks.Get(profileId, id)!, sealer, Triggers?.Status(profileId, DataStore.Now()).GetValueOrDefault(id)));
+        return Ok(Current(profileId, id, sealer));
+    }
+
+    /// <summary>
+    /// Turns the task off, as the editor's "enabled" box does, without sending the definition. Needs no
+    /// invite (it only stops things); resuming goes through <c>PUT /api/tasks/{id}</c>, which validates.
+    /// </summary>
+    [HttpPost("{id}/pause")]
+    public IActionResult Pause(string id)
+    {
+        if (Gate(out var profileId, out var sealer) is { } refusal)
+            return refusal;
+        if (!tasks.Pause(profileId, id))
+            return NotFound(new { error = "No such task.", code = "TASK_NOT_FOUND" });
+        logger.LogInformation("Task {Task} paused.", id);
+        return Ok(Current(profileId, id, sealer));
+    }
+
+    /// <summary>
+    /// Skips the next scheduled run of an enabled cron task: its next run moves to the occurrence after.
+    /// <c>409 TASK_NOT_SCHEDULED</c> for a paused or condition task (pause those instead); <c>409 TASK_CHANGED</c>
+    /// when the run was claimed or the task edited meanwhile (look again).
+    /// </summary>
+    [HttpPost("{id}/skip")]
+    public IActionResult Skip(string id)
+    {
+        if (Gate(out var profileId, out var sealer) is { } refusal)
+            return refusal;
+        if (tasks.Get(profileId, id) is not { } task)
+            return NotFound(new { error = "No such task.", code = "TASK_NOT_FOUND" });
+        var definition = TaskDefinition.Open(sealer, profileId, id, task.Definition);
+        if (!task.Enabled || task.NextRunAt is not { } next || definition is null || definition.Trigger is not null)
+            return Conflict(new
+            {
+                error = "Only an enabled task on a schedule has a next run to skip. Pause a condition-triggered task instead.",
+                code = "TASK_NOT_SCHEDULED",
+            });
+
+        var after = TaskDefinition.NextRun(definition.Cron, definition.TimeZone, DateTimeOffset.FromUnixTimeMilliseconds(next));
+        if (after is null)
+            return Conflict(new { error = "This schedule has no run after the next one; pause the task instead.", code = "TASK_NOT_SCHEDULED" });
+        if (!tasks.Skip(profileId, id, next, after.Value.ToUnixTimeMilliseconds()))
+            return Conflict(new { error = "The task changed or started meanwhile. Look at it again.", code = "TASK_CHANGED" });
+
+        logger.LogInformation("Task {Task}: next run skipped.", id);
+        return Ok(new { skipped = DateTimeOffset.FromUnixTimeMilliseconds(next), task = Current(profileId, id, sealer) });
+    }
+
+    /// <summary>
+    /// Sets the note for the task's next run (<c>{ text }</c>; empty or null clears it). The next run that
+    /// completes, scheduled, condition or "Run now", reads it and clears it; a test run reads it and leaves it.
+    /// Sealed with DATA_KEY (the server must read it unattended). <c>400 NOTE_TOO_LONG</c>,
+    /// <c>409 NOTE_NOT_USED</c> for an alert-only condition task (no model runs), <c>403 TASKS_NOT_INVITED</c>
+    /// for setting (not clearing) without access.
+    /// </summary>
+    [HttpPut("{id}/note")]
+    public IActionResult PutNote(string id, [FromBody] NoteRequest request)
+    {
+        if (Gate(out var profileId, out var sealer) is { } refusal)
+            return refusal;
+        if (tasks.Get(profileId, id) is not { } task)
+            return NotFound(new { error = "No such task.", code = "TASK_NOT_FOUND" });
+
+        var text = ProfileInstructions.Clean(request.Text, TaskPrompt.MaxNoteChars, out var tooLong);
+        if (tooLong)
+            return BadRequest(new { error = $"A note can be at most {TaskPrompt.MaxNoteChars} characters.", code = "NOTE_TOO_LONG" });
+
+        if (text is null)
+        {
+            tasks.SetNote(profileId, id, null);
+            logger.LogInformation("Task {Task}: note cleared.", id);
+            return Ok(Current(profileId, id, sealer));
+        }
+
+        if (TaskAccess.Refusal(this, options, profiles, profileId) is { } notInvited)
+            return notInvited;
+        if (TaskDefinition.Open(sealer, profileId, id, task.Definition) is { Trigger.IsAlert: true })
+            return Conflict(new { error = "This task only sends an alert; no model reads a note.", code = "NOTE_NOT_USED" });
+
+        var plaintext = System.Text.Encoding.UTF8.GetBytes(text);
+        tasks.SetNote(profileId, id, sealer.SealString(plaintext, ProfileCrypto.TaskNoteLabel, TaskRunner.NoteContext(profileId, id)));
+        System.Security.Cryptography.CryptographicOperations.ZeroMemory(plaintext);
+        logger.LogInformation("Task {Task}: note set.", id);
+        return Ok(Current(profileId, id, sealer));
     }
 
     [HttpDelete("{id}")]
@@ -229,9 +318,17 @@ public sealed class TasksController(
     private static long? NextRun(TaskDefinition definition, bool enabled) =>
         enabled ? TaskDefinition.NextRun(definition.Cron, definition.TimeZone, DateTimeOffset.UtcNow)?.ToUnixTimeMilliseconds() : null;
 
-    private static TaskView View(TaskRow t, Sealer sealer, TriggerStatus? trigger = null) => new(
+    private TaskView Current(string profileId, string id, Sealer sealer) =>
+        View(tasks.Get(profileId, id)!, sealer, Triggers?.Status(profileId, DataStore.Now()).GetValueOrDefault(id), tasks.Notes(profileId));
+
+    private static TaskView View(TaskRow t, Sealer sealer, TriggerStatus? trigger,
+        IReadOnlyDictionary<string, (string Sealed, long SetAt)> notes) => new(
         t.Id, t.Enabled, t.Status, t.ConsecutiveFailures, Time(t.NextRunAt), Time(t.LastRunAt),
-        TaskDefinition.Open(sealer, t.ProfileId, t.Id, t.Definition), trigger);
+        TaskDefinition.Open(sealer, t.ProfileId, t.Id, t.Definition), trigger,
+        notes.TryGetValue(t.Id, out var n)
+            ? new NoteView(sealer.OpenString(n.Sealed, ProfileCrypto.TaskNoteLabel, TaskRunner.NoteContext(t.ProfileId, t.Id)) is { } p
+                ? System.Text.Encoding.UTF8.GetString(p) : null, DateTimeOffset.FromUnixTimeMilliseconds(n.SetAt))
+            : null);
 
     private static RunView RunOf(TaskRunRow r, bool withTranscript) => new(
         r.Id, r.TaskId, DateTimeOffset.FromUnixTimeMilliseconds(r.StartedAt), Time(r.FinishedAt), r.Status, r.DryRun, r.Trigger,
